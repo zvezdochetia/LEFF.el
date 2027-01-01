@@ -129,6 +129,8 @@
     . "LEFF crypto: PBKDF2 iterations must be a positive integer: %S")
    (crypto-invalid-dk-len
     . "LEFF crypto: PBKDF2 derived key length must be a positive integer within RFC 2898 bounds: %S")
+   (crypto-invalid-hkdf-len
+    . "LEFF crypto: HKDF output length must be an integer in 0..%d: %S")
    (crypto-invalid-cli-backend
     . "LEFF crypto: unsupported CLI backend: %S")
    (crypto-no-entropy-source
@@ -185,6 +187,8 @@
     . "LEFF crypto: число итераций PBKDF2 должно быть положительным целым числом: %S")
    (crypto-invalid-dk-len
     . "LEFF crypto: длина производного ключа PBKDF2 должна быть положительным целым числом в пределах RFC 2898: %S")
+   (crypto-invalid-hkdf-len
+    . "LEFF crypto: длина выхода HKDF должна быть целым числом от 0 до %d: %S")
    (crypto-invalid-cli-backend
     . "LEFF crypto: неподдерживаемый CLI-бэкенд: %S")
    (crypto-no-entropy-source
@@ -615,7 +619,7 @@ ID must be an integer in 1..255.  SYM must be a non-nil symbol.
 SPEC is a property list supporting keys such as:
 - `:digest-size'     - output length in bytes (e.g., 64 for 512-bit hashes)
 - `:block-size'      - internal HMAC block size in bytes
-                       (72 for SHA3-512, 128 for SHA-512, 64 for Streebog/BLAKE3)
+                       (72 SHA3-512, 128 SHA-512, 64 Streebog/BLAKE3)
 - `:elisp-fn'        - pure ELisp function `(lambda (data) ...)' returning
                        a unibyte digest (aliases `:fn', `:hash-fn' accepted)
 - `:gnutls-alg'      - GnuTLS digest symbol (e.g., `SHA3-512', `SHA512')
@@ -876,16 +880,47 @@ Always returns nil when `leff-crypto-ignore-gnutls' is non-nil."
        (fboundp 'gnutls-symmetric-encrypt)
        t))
 
+(defvar leff-crypto--gnutls-digests-cache :uninitialized
+  "Session cache for `(gnutls-digests)' to avoid repeated C alist builds.")
+
+(defvar leff-crypto--gnutls-ciphers-cache :uninitialized
+  "Session cache for `(gnutls-ciphers)' to avoid repeated C alist builds.")
+
+(defun leff-crypto--gnutls-digests ()
+  "Return cached `(gnutls-digests)' alist when GnuTLS is enabled."
+  (when (leff-crypto-gnutls-available-p)
+    (when (eq leff-crypto--gnutls-digests-cache :uninitialized)
+      (setq leff-crypto--gnutls-digests-cache (gnutls-digests)))
+    leff-crypto--gnutls-digests-cache))
+
+(defun leff-crypto--gnutls-ciphers ()
+  "Return cached `(gnutls-ciphers)' alist when GnuTLS is enabled."
+  (when (leff-crypto-gnutls-available-p)
+    (when (eq leff-crypto--gnutls-ciphers-cache :uninitialized)
+      (setq leff-crypto--gnutls-ciphers-cache (gnutls-ciphers)))
+    leff-crypto--gnutls-ciphers-cache))
+
 (defun leff-crypto--gnutls-has-digest-p (alg)
   "Return non-nil if GnuTLS is enabled and supports digest symbol ALG."
   (and alg
-       (leff-crypto-gnutls-available-p)
-       (consp (assq alg (gnutls-digests)))))
+       (consp (assq alg (leff-crypto--gnutls-digests)))))
 
 (defun leff-crypto--gnutls-cipher-entry (alg)
   "Return GnuTLS cipher info entry for symbol ALG if available, or nil."
-  (when (and alg (leff-crypto-gnutls-available-p))
-    (assq alg (gnutls-ciphers))))
+  (when alg
+    (assq alg (leff-crypto--gnutls-ciphers))))
+
+(defun leff-crypto-hash-fast-p (hash-sym)
+  "Return non-nil if HASH-SYM currently executes via a C backend.
+Returns nil when `leff-crypto-ignore-gnutls' is non-nil or when HASH-SYM
+falls back to a pure ELisp implementation."
+  (let ((spec (gethash hash-sym leff-crypto--hashes)))
+    (and spec
+         (not leff-crypto-ignore-gnutls)
+         (or (leff-crypto--gnutls-has-digest-p (plist-get spec :gnutls-alg))
+             (and (plist-get spec :secure-hash-alg)
+                  (fboundp 'secure-hash)
+                  t)))))
 
 (defun leff-crypto--resolve-hash-spec (hash-sym)
   "Return internal spec plist for HASH-SYM, or signal an error if unknown."
@@ -1059,6 +1094,32 @@ signals `leff-crypto-error' if no secure OS entropy source is available."
 ;; Hashing
 ;; ============================================================================
 
+(defun leff-crypto--resolve-hash-fn (hash-sym)
+  "Resolve HASH-SYM once to `(FN . EXPECTED-LEN)' for fast repeated calls.
+FN accepts a unibyte string and returns a raw binary unibyte digest."
+  (let* ((spec (leff-crypto--resolve-hash-spec hash-sym))
+         (expected-len (plist-get spec :digest-size))
+         (gnutls-alg (plist-get spec :gnutls-alg))
+         (secure-alg (plist-get spec :secure-hash-alg))
+         (fn
+          (cond
+           ;; 1. GnuTLS C implementation (when enabled and supported).
+           ((leff-crypto--gnutls-has-digest-p gnutls-alg)
+            (lambda (d) (gnutls-hash-digest gnutls-alg d)))
+           ;; 2. Built-in C `secure-hash' (e.g. SHA-512) when not ignored.
+           ((and (not leff-crypto-ignore-gnutls)
+                 secure-alg
+                 (fboundp 'secure-hash))
+            (lambda (d) (secure-hash secure-alg d nil nil t)))
+           ;; 3. Pure ELisp implementation.
+           (t
+            (let ((elisp-fn (leff-crypto--extract-hash-elisp-fn spec)))
+              (unless elisp-fn
+                (signal 'leff-crypto-unsupported-error
+                        (list (leff-t 'crypto-hash-unavailable hash-sym))))
+              elisp-fn)))))
+    (cons fn expected-len)))
+
 (defun leff-crypto-hash (hash-sym data)
   "Compute cryptographic digest of unibyte string DATA using HASH-SYM.
 Returns a raw binary unibyte string of the digest length (64 bytes for
@@ -1070,27 +1131,10 @@ falling back to the registered pure ELisp implementation.  When
 `leff-crypto-ignore-gnutls' is non-nil, always executes the pure ELisp
 implementation."
   (leff-crypto--assert-unibyte data 'data)
-  (let* ((spec (leff-crypto--resolve-hash-spec hash-sym))
-         (expected-len (plist-get spec :digest-size))
-         (gnutls-alg (plist-get spec :gnutls-alg))
-         (secure-alg (plist-get spec :secure-hash-alg))
-         (result nil))
-    (cond
-     ;; 1. GnuTLS C implementation (when enabled and algorithm is supported).
-     ((leff-crypto--gnutls-has-digest-p gnutls-alg)
-      (setq result (gnutls-hash-digest gnutls-alg data)))
-     ;; 2. Built-in C `secure-hash' for SHA-512 when GnuTLS is not ignored.
-     ((and (not leff-crypto-ignore-gnutls)
-           secure-alg
-           (fboundp 'secure-hash))
-      (setq result (secure-hash secure-alg data nil nil t)))
-     ;; 3. Pure ELisp implementation.
-     (t
-      (let ((elisp-fn (leff-crypto--extract-hash-elisp-fn spec)))
-        (unless elisp-fn
-          (signal 'leff-crypto-unsupported-error
-                  (list (leff-t 'crypto-hash-unavailable hash-sym))))
-        (setq result (funcall elisp-fn data)))))
+  (let* ((resolved (leff-crypto--resolve-hash-fn hash-sym))
+         (fn (car resolved))
+         (expected-len (cdr resolved))
+         (result (funcall fn data)))
     (unless (and (stringp result)
                  (not (multibyte-string-p result))
                  (or (null expected-len) (= (length result) expected-len)))
@@ -1130,20 +1174,25 @@ Callers must wipe both returned strings with `leff-sec-wipe-string'."
         (when hashed-key
           (leff-sec-wipe-string hashed-key))))))
 
-(defun leff-crypto--hmac-with-pads (hash-sym ipad opad data)
-  "Compute RFC 2104 HMAC of unibyte DATA using precomputed IPAD and OPAD."
+(defun leff-crypto--hmac-with-pads-fast (hash-fn ipad opad data)
+  "Compute RFC 2104 HMAC of unibyte DATA using pre-resolved HASH-FN."
   (let ((inner-in nil)
         (inner-hash nil)
         (outer-in nil))
     (unwind-protect
         (progn
           (setq inner-in (concat ipad data)
-                inner-hash (leff-crypto-hash hash-sym inner-in)
+                inner-hash (funcall hash-fn inner-in)
                 outer-in (concat opad inner-hash))
-          (leff-crypto-hash hash-sym outer-in))
+          (funcall hash-fn outer-in))
       (leff-sec-wipe-string inner-in)
       (leff-sec-wipe-string inner-hash)
       (leff-sec-wipe-string outer-in))))
+
+(defun leff-crypto--hmac-with-pads (hash-sym ipad opad data)
+  "Compute RFC 2104 HMAC of unibyte DATA using precomputed IPAD and OPAD."
+  (let ((hash-fn (car (leff-crypto--resolve-hash-fn hash-sym))))
+    (leff-crypto--hmac-with-pads-fast hash-fn ipad opad data)))
 
 (defun leff-crypto-hmac (hash-sym key data)
   "Compute RFC 2104 HMAC of unibyte DATA with unibyte KEY using HASH-SYM.
@@ -1152,14 +1201,26 @@ for `sha512', 64 bytes for `streebog-512' and `blake3-512').
 Returns a raw binary unibyte MAC string."
   (leff-crypto--assert-unibyte key 'key)
   (leff-crypto--assert-unibyte data 'data)
-  (let ((pads (leff-crypto--hmac-prepare hash-sym key)))
+  (let* ((resolved (leff-crypto--resolve-hash-fn hash-sym))
+         (hash-fn (car resolved))
+         (expected-len (cdr resolved))
+         (pads (leff-crypto--hmac-prepare hash-sym key))
+         (mac nil))
     (unwind-protect
-        (leff-crypto--hmac-with-pads hash-sym (car pads) (cdr pads) data)
+        (progn
+          (setq mac (leff-crypto--hmac-with-pads-fast
+                     hash-fn (car pads) (cdr pads) data))
+          (unless (and (stringp mac)
+                       (not (multibyte-string-p mac))
+                       (or (null expected-len) (= (length mac) expected-len)))
+            (signal 'leff-crypto-error
+                    (list (leff-t 'crypto-backend-output-invalid hash-sym))))
+          mac)
       (leff-sec-wipe-string (car pads))
       (leff-sec-wipe-string (cdr pads)))))
 
 ;; ============================================================================
-;; PBKDF2 (RFC 2898 / RFC 8018) & Keyfile Mixing
+;; PBKDF2 (RFC 2898 / RFC 8018), HKDF (RFC 5869) & Keyfile Mixing
 ;; ============================================================================
 
 (defun leff-crypto-pbkdf2 (hash-sym password salt iterations dk-len)
@@ -1177,7 +1238,8 @@ be positive integers."
     (unless (and (integerp dk-len) (>= dk-len 1) (<= dk-len max-dk-len))
       (signal 'leff-crypto-invalid-argument-error
               (list (leff-t 'crypto-invalid-dk-len dk-len))))
-    (let* ((num-blocks (/ (+ dk-len hlen -1) hlen))
+    (let* ((hash-fn (car (leff-crypto--resolve-hash-fn hash-sym)))
+           (num-blocks (/ (+ dk-len hlen -1) hlen))
            (pads (leff-crypto--hmac-prepare hash-sym password))
            (ipad (car pads))
            (opad (cdr pads))
@@ -1194,13 +1256,19 @@ be positive integers."
                 (unwind-protect
                     (progn
                       (setq salt-i (concat salt (leff-crypto--u32-be block-idx))
-                            u (leff-crypto--hmac-with-pads
-                               hash-sym ipad opad salt-i)
-                            t-acc (copy-sequence u))
+                            u (leff-crypto--hmac-with-pads-fast
+                               hash-fn ipad opad salt-i))
+                      (unless (and (stringp u)
+                                   (not (multibyte-string-p u))
+                                   (= (length u) hlen))
+                        (signal 'leff-crypto-error
+                                (list (leff-t 'crypto-backend-output-invalid
+                                              hash-sym))))
+                      (setq t-acc (copy-sequence u))
                       (let ((iter 1))
                         (while (< iter iterations)
-                          (let ((next-u (leff-crypto--hmac-with-pads
-                                         hash-sym ipad opad u)))
+                          (let ((next-u (leff-crypto--hmac-with-pads-fast
+                                         hash-fn ipad opad u)))
                             (leff-sec-wipe-string u)
                             (setq u next-u)
                             (leff-crypto--xor-into t-acc u))
@@ -1225,6 +1293,64 @@ be positive integers."
         (dolist (blk blocks)
           (leff-sec-wipe-string blk))
         (leff-sec-wipe-string full)))))
+
+(defun leff-crypto-hkdf (hash-sym salt ikm info out-len)
+  "Derive OUT-LEN unibyte bytes via RFC 5869 HKDF over HASH-SYM.
+SALT (may be empty), IKM, and INFO must be unibyte strings.
+OUT-LEN must be an integer in 0..255*HashLen."
+  (leff-crypto--assert-unibyte salt 'salt)
+  (leff-crypto--assert-unibyte ikm 'ikm)
+  (leff-crypto--assert-unibyte info 'info)
+  (let* ((spec (leff-crypto--resolve-hash-spec hash-sym))
+         (hlen (or (plist-get spec :digest-size) 64))
+         (max-len (* 255 hlen)))
+    (unless (and (integerp out-len) (>= out-len 0) (<= out-len max-len))
+      (signal 'leff-crypto-invalid-argument-error
+              (list (leff-t 'crypto-invalid-hkdf-len max-len out-len))))
+    (if (= out-len 0)
+        (unibyte-string)
+      (let* ((eff-salt (if (> (length salt) 0) salt (make-string hlen 0)))
+             (hash-fn (car (leff-crypto--resolve-hash-fn hash-sym)))
+             (n (/ (+ out-len hlen -1) hlen))
+             (prk nil)
+             (pads nil)
+             (blocks nil)
+             (prev (unibyte-string))
+             (counter 1)
+             (full nil)
+             (out nil))
+        (unwind-protect
+            (progn
+              (setq prk (leff-crypto-hmac hash-sym eff-salt ikm)
+                    pads (leff-crypto--hmac-prepare hash-sym prk))
+              (while (<= counter n)
+                (let ((msg nil)
+                      (blk nil))
+                  (unwind-protect
+                      (progn
+                        (setq msg (concat prev info (unibyte-string counter))
+                              blk (leff-crypto--hmac-with-pads-fast
+                                   hash-fn (car pads) (cdr pads) msg))
+                        (push blk blocks)
+                        (setq prev blk
+                              blk nil))
+                    (leff-sec-wipe-string msg)
+                    (leff-sec-wipe-string blk)))
+                (setq counter (1+ counter)))
+              (setq blocks (nreverse blocks)
+                    full (apply #'concat blocks))
+              (if (= (length full) out-len)
+                  (setq out full
+                        full nil)
+                (setq out (substring full 0 out-len)))
+              out)
+          (leff-sec-wipe-string prk)
+          (when pads
+            (leff-sec-wipe-string (car pads))
+            (leff-sec-wipe-string (cdr pads)))
+          (dolist (blk blocks)
+            (leff-sec-wipe-string blk))
+          (leff-sec-wipe-string full))))))
 
 (defun leff-crypto-mix-keyfile (password keyfile-bytes &optional hash-sym)
   "Combine unibyte PASSWORD with optional unibyte KEYFILE-BYTES using HASH-SYM.
