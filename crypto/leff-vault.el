@@ -160,7 +160,13 @@
    (vault-unlocked
     . "LEFF vault unlocked.")
    (vault-cache-disabled-per-action
-    . "LEFF vault: key caching is disabled under `per-action' policy")))
+    . "LEFF vault: key caching is disabled under `per-action' policy")
+   (vault-master-key-required
+    . "LEFF vault: master key (vault-key.leff) is required to decrypt v2 container")
+   (vault-invalid-master-key
+    . "LEFF vault: invalid or corrupted master key in vault-key.leff")
+   (vault-invalid-kdf-hash
+    . "LEFF vault: KDF hash must be `auto', nil, or a registered 512-bit hash: %S")))
 
 (leff-i18n-register-dict
  'ru
@@ -211,7 +217,13 @@
    (vault-unlocked
     . "Хранилище LEFF разблокировано.")
    (vault-cache-disabled-per-action
-    . "Хранилище LEFF: кэширование ключа отключено при политике `per-action'")))
+    . "Хранилище LEFF: кэширование ключа отключено при политике `per-action'")
+   (vault-master-key-required
+    . "Хранилище LEFF: для расшифровки контейнера v2 требуется мастер-ключ (vault-key.leff)")
+   (vault-invalid-master-key
+    . "Хранилище LEFF: некорректный или повреждённый мастер-ключ в vault-key.leff")
+   (vault-invalid-kdf-hash
+    . "Хранилище LEFF: хеш для KDF должен быть `auto', nil или зарегистрированной 512-битной функцией: %S")))
 
 ;; ============================================================================
 ;; Constants
@@ -221,7 +233,19 @@
   "4-byte ASCII magic header identifying a LEFF encrypted container.")
 
 (defconst leff-vault--format-version 1
-  "Binary container format version byte (`0x01').")
+  "Legacy binary container format version byte (`0x01', PBKDF2 per file).")
+
+(defconst leff-vault--format-version-v1 1
+  "Binary container format v1 (`0x01', standalone PBKDF2 per container).")
+
+(defconst leff-vault--format-version-v2 2
+  "Binary container format v2 (`0x02', fast HKDF from vault master key).")
+
+(defconst leff-vault--key-filename "vault-key.leff"
+  "Name of the wrapped master-key container file inside the vault root.")
+
+(defconst leff-vault--master-key-size 64
+  "Length in bytes (512 bits) of the random vault master key.")
 
 (defconst leff-vault--salt-size 32
   "Salt length in bytes stored in each LEFF container header.")
@@ -251,7 +275,13 @@
   "Domain separation tag for deriving per-layer cascade cipher keys.")
 
 (defconst leff-vault--domain-mac-key "LEFF-VAULT-V1-MAC-KEY"
-  "Domain separation tag for deriving the container authentication MAC key.")
+  "Domain separation tag for deriving the v1 container MAC key.")
+
+(defconst leff-vault--domain-v2-cipher-key "LEFF-VAULT-V2-CIPHER-KEY"
+  "Domain separation tag for deriving v2 per-layer cascade cipher keys.")
+
+(defconst leff-vault--domain-v2-mac-key "LEFF-VAULT-V2-MAC-KEY"
+  "Domain separation tag for deriving the v2 container MAC key.")
 
 (defconst leff-vault--uuid-v4-regexp
   "\\`[0-9a-f]\\{8\\}-[0-9a-f]\\{4\\}-4[0-9a-f]\\{3\\}-[89ab][0-9a-f]\\{3\\}-[0-9a-f]\\{12\\}\\'"
@@ -277,6 +307,10 @@
   "Cached parsed manifest plist for the active unlocked session.
 Plist keys: `:dir', `:encrypt-p', `:keyfile-path', `:sig', `:entries'.")
 
+(defvar leff-vault--master-key-cache nil
+  "Cached 64-byte vault master key plist for the active unlocked session.
+Plist keys: `:dir', `:keyfile-path', `:keyfile-sig', `:sig', `:master-key'.")
+
 ;; ============================================================================
 ;; Customization
 ;; ============================================================================
@@ -291,6 +325,8 @@ Plist keys: `:dir', `:encrypt-p', `:keyfile-path', `:sig', `:entries'.")
   :type 'directory
   :set (lambda (sym val)
          (set-default sym val)
+         (when (fboundp 'leff-vault--clear-master-key-cache)
+           (leff-vault--clear-master-key-cache))
          (when (fboundp 'leff-vault--clear-manifest-cache)
            (leff-vault--clear-manifest-cache)))
   :group 'leff-vault)
@@ -301,6 +337,8 @@ Independent of `leff-vault-obfuscate-names-p'."
   :type 'boolean
   :set (lambda (sym val)
          (set-default sym (and val t))
+         (when (fboundp 'leff-vault--clear-master-key-cache)
+           (leff-vault--clear-master-key-cache))
          (when (fboundp 'leff-vault--clear-manifest-cache)
            (leff-vault--clear-manifest-cache)))
   :group 'leff-vault)
@@ -354,8 +392,39 @@ When nil, only the master passphrase is used."
          (set-default sym (if (and (stringp val) (not (string-empty-p val)))
                               val
                             nil))
+         (when (fboundp 'leff-vault--clear-master-key-cache)
+           (leff-vault--clear-master-key-cache))
          (when (fboundp 'leff-vault--clear-manifest-cache)
            (leff-vault--clear-manifest-cache)))
+  :group 'leff-vault)
+
+(defcustom leff-vault-use-master-key-p t
+  "When non-nil, wrap a 64-byte master key in `vault-key.leff' (v1).
+Data files are encrypted as fast v2 containers derived via HKDF from
+the cached master key, running PBKDF2 only once per unlock.  Existing
+v1 containers remain transparently readable."
+  :type 'boolean
+  :set (lambda (sym val)
+         (set-default sym (and val t))
+         (when (fboundp 'leff-vault--clear-master-key-cache)
+           (leff-vault--clear-master-key-cache))
+         (when (fboundp 'leff-vault--clear-manifest-cache)
+           (leff-vault--clear-manifest-cache)))
+  :group 'leff-vault)
+
+(defcustom leff-vault-kdf-hash 'auto
+  "Hash algorithm used for PBKDF2 when wrapping `vault-key.leff'.
+- `auto': use `leff-vault-hash' if C-accelerated, otherwise `sha512'
+  when C `sha512' is available, else `leff-vault-hash'.
+- nil: always use `leff-vault-hash' directly.
+- symbol: explicitly use that registered 512-bit hash algorithm."
+  :type '(choice (const :tag "Auto (C-accelerated SHA-512 fallback)" auto)
+                 (const :tag "Same as leff-vault-hash" nil)
+                 (symbol :tag "Explicit 512-bit hash symbol"))
+  :set (lambda (sym val)
+         (when (fboundp 'leff-vault--validate-kdf-hash)
+           (leff-vault--validate-kdf-hash val))
+         (set-default sym val))
   :group 'leff-vault)
 
 (defcustom leff-vault-file-modes #o600
@@ -444,13 +513,10 @@ When nil, only the master passphrase is used."
   "Encode Emacs string STR to a fresh mutable UTF-8 unibyte string."
   (unless (stringp str)
     (signal 'leff-vault-error (list (leff-t 'vault-not-string))))
-  (let* ((raw (encode-coding-string str 'utf-8))
-         (uni (if (multibyte-string-p raw)
-                  (string-as-unibyte raw)
-                raw)))
-    (if (eq uni str)
-        (copy-sequence uni)
-      uni)))
+  (let ((raw (encode-coding-string str 'utf-8)))
+    (if (eq raw str)
+        (copy-sequence raw)
+      raw)))
 
 (defun leff-vault--unibyte-to-utf8 (bytes)
   "Decode unibyte UTF-8 string BYTES into a standard Emacs UTF-8 string."
@@ -496,6 +562,30 @@ When nil, only the master passphrase is used."
             (list (leff-t 'vault-invalid-iterations iterations))))
   iterations)
 
+(defun leff-vault--validate-kdf-hash (val)
+  "Validate `leff-vault-kdf-hash' setting VAL (`auto', nil, or 512-bit hash)."
+  (cond
+   ((or (eq val 'auto) (null val)) val)
+   ((symbolp val)
+    (leff-vault--validate-hash val)
+    val)
+   (t
+    (signal 'leff-vault-config-error
+            (list (leff-t 'vault-invalid-kdf-hash val))))))
+
+(defun leff-vault--effective-kdf-hash (hash-sym kdf-hash-pref)
+  "Resolve concrete 512-bit hash for PBKDF2 from HASH-SYM and KDF-HASH-PREF."
+  (cond
+   ((eq kdf-hash-pref 'auto)
+    (cond
+     ((leff-crypto-hash-fast-p hash-sym) hash-sym)
+     ((leff-crypto-hash-fast-p 'sha512) 'sha512)
+     (t hash-sym)))
+   ((null kdf-hash-pref) hash-sym)
+   (t
+    (leff-vault--validate-hash kdf-hash-pref)
+    kdf-hash-pref)))
+
 (defun leff-vault--vault-root (&optional dir)
   "Return canonical absolute vault root path without trailing slash for DIR."
   (directory-file-name (expand-file-name (or dir leff-vault-directory))))
@@ -522,7 +612,8 @@ traversal segments (`.', `..'), empty segments, or reserved internal names."
                 (string-prefix-p leff-vault--temp-prefix part))
         (signal 'leff-vault-path-error
                 (list (leff-t 'vault-invalid-path logical-path)))))
-    (when (string= logical-path leff-vault--manifest-filename)
+    (when (or (string= logical-path leff-vault--manifest-filename)
+              (string= logical-path leff-vault--key-filename))
       (signal 'leff-vault-path-error
               (list (leff-t 'vault-invalid-path logical-path)))))
   logical-path)
@@ -703,30 +794,46 @@ Uses the RFC 5869 HKDF-Expand counter construction:
         (leff-sec-wipe-string full)))))
 
 (defun leff-vault--derive-container-keys
-    (hash-sym hash-id cipher-specs salt iterations pass-bytes keyfile-bytes)
+    (hash-sym hash-id cipher-specs salt iterations pass-bytes keyfile-bytes
+              &optional version master-key)
   "Derive independent cascade cipher keys and 64-byte MAC key for a container.
-HASH-SYM and HASH-ID identify the 512-bit hash algorithm; CIPHER-SPECS is
-the ordered list of 1..3 cipher specification plists; SALT is 32 unibyte
-bytes; ITERATIONS is the PBKDF2 iteration count; PASS-BYTES and optional
-KEYFILE-BYTES are unibyte secrets.
+For VERSION 1 (default), derives PRK via `leff-crypto-pbkdf2' from
+PASS-BYTES and optional KEYFILE-BYTES.  For VERSION 2, derives PRK via
+HKDF-Extract (`HMAC(salt, master-key)') from 64-byte MASTER-KEY.
 
 Returns `(CIPHER-KEYS . MAC-KEY)'.  Callers must wipe every returned key."
-  (let ((mixed nil)
-        (prk nil)
-        (cipher-keys nil)
-        (mac-key nil)
-        (ok nil))
+  (let* ((ver (or version leff-vault--format-version-v1))
+         (v2-p (= ver leff-vault--format-version-v2))
+         (cipher-domain (if v2-p
+                            leff-vault--domain-v2-cipher-key
+                          leff-vault--domain-cipher-key))
+         (mac-domain (if v2-p
+                         leff-vault--domain-v2-mac-key
+                       leff-vault--domain-mac-key))
+         (mixed nil)
+         (prk nil)
+         (cipher-keys nil)
+         (mac-key nil)
+         (ok nil))
     (unwind-protect
         (progn
-          (setq mixed (leff-crypto-mix-keyfile pass-bytes keyfile-bytes hash-sym)
-                prk (leff-crypto-pbkdf2 hash-sym mixed salt iterations
-                                        leff-vault--mac-size))
+          (if v2-p
+              (progn
+                (unless (and (stringp master-key)
+                             (not (multibyte-string-p master-key))
+                             (= (length master-key) leff-vault--master-key-size))
+                  (signal 'leff-vault-error
+                          (list (leff-t 'vault-master-key-required))))
+                (setq prk (leff-crypto-hmac hash-sym salt master-key)))
+            (setq mixed (leff-crypto-mix-keyfile pass-bytes keyfile-bytes hash-sym)
+                  prk (leff-crypto-pbkdf2 hash-sym mixed salt iterations
+                                          leff-vault--mac-size)))
           ;; Derive an independent key of exact `:key-size' for each cascade layer.
           (let ((idx 0))
             (dolist (spec cipher-specs)
               (let* ((cid (plist-get spec :id))
                      (klen (plist-get spec :key-size))
-                     (info (concat leff-vault--domain-cipher-key
+                     (info (concat cipher-domain
                                    (unibyte-string idx cid)
                                    (leff-vault--u32-be klen)))
                      (ckey (leff-vault--expand-key hash-sym prk info klen)))
@@ -734,7 +841,7 @@ Returns `(CIPHER-KEYS . MAC-KEY)'.  Callers must wipe every returned key."
               (setq idx (1+ idx))))
           (setq cipher-keys (nreverse cipher-keys))
           ;; Derive a separate 64-byte authentication MAC key.
-          (let ((mac-info (concat leff-vault--domain-mac-key
+          (let ((mac-info (concat mac-domain
                                   (unibyte-string hash-id)
                                   (leff-vault--u32-be leff-vault--mac-size))))
             (setq mac-key (leff-vault--expand-key
@@ -750,9 +857,8 @@ Returns `(CIPHER-KEYS . MAC-KEY)'.  Callers must wipe every returned key."
 
 (defun leff-vault--parse-container (container-bytes)
   "Parse and validate header structure of unibyte CONTAINER-BYTES.
-Returns a plist describing the parsed header and payload bounds without
-requiring the passphrase.  Signals `leff-vault-format-error' on malformed
-or unsupported containers."
+Supports container versions 1 (PBKDF2) and 2 (HKDF master key).
+Returns a metadata plist without requiring the passphrase."
   (unless (and (stringp container-bytes) (not (multibyte-string-p container-bytes)))
     (signal 'leff-vault-format-error
             (list (leff-t 'vault-invalid-format))))
@@ -765,83 +871,85 @@ or unsupported containers."
       (signal 'leff-vault-format-error
               (list (leff-t 'vault-invalid-format))))
     (let ((version (aref container-bytes 4)))
-      (unless (= version leff-vault--format-version)
+      (unless (or (= version leff-vault--format-version-v1)
+                  (= version leff-vault--format-version-v2))
         (signal 'leff-vault-format-error
-                (list (leff-t 'vault-unsupported-version version)))))
-    (let* ((hash-id (aref container-bytes 5))
-           (hash-sym (leff-crypto-hash-by-id hash-id))
-           (hash-spec (and hash-sym (leff-crypto-hash-spec hash-sym))))
-      (unless (and hash-sym hash-spec
-                   (= (or (plist-get hash-spec :digest-size) 0)
-                      leff-vault--mac-size))
-        (signal 'leff-vault-format-error
-                (list (leff-t 'vault-unknown-hash-id hash-id))))
-      (let ((iterations (leff-vault--read-u32-be container-bytes 6))
-            (cipher-count (aref container-bytes 10)))
-        (when (< iterations 1)
+                (list (leff-t 'vault-unsupported-version version))))
+      (let* ((hash-id (aref container-bytes 5))
+             (hash-sym (leff-crypto-hash-by-id hash-id))
+             (hash-spec (and hash-sym (leff-crypto-hash-spec hash-sym))))
+        (unless (and hash-sym hash-spec
+                     (= (or (plist-get hash-spec :digest-size) 0)
+                        leff-vault--mac-size))
           (signal 'leff-vault-format-error
-                  (list (leff-t 'vault-invalid-iterations iterations))))
-        (when (or (< cipher-count leff-vault--min-ciphers)
-                  (> cipher-count leff-vault--max-ciphers))
-          (signal 'leff-vault-format-error
-                  (list (leff-t 'vault-invalid-cipher-count cipher-count))))
-        (let ((salt-start (+ 11 cipher-count))
-              (iv-start (+ 11 cipher-count leff-vault--salt-size)))
-          (when (< total-len (+ iv-start leff-vault--mac-size))
+                  (list (leff-t 'vault-unknown-hash-id hash-id))))
+        (let ((iterations (leff-vault--read-u32-be container-bytes 6))
+              (cipher-count (aref container-bytes 10)))
+          (when (and (= version leff-vault--format-version-v1)
+                     (< iterations 1))
             (signal 'leff-vault-format-error
-                    (list (leff-t 'vault-invalid-format))))
-          ;; Resolve cipher IDs and required IV sizes.
-          (let ((cipher-ids nil)
-                (cipher-syms nil)
-                (cipher-specs nil)
-                (iv-lengths nil)
-                (total-iv-len 0)
-                (i 0))
-            (while (< i cipher-count)
-              (let* ((cid (aref container-bytes (+ 11 i)))
-                     (csym (leff-crypto-cipher-by-id cid))
-                     (cspec (and csym (leff-crypto-cipher-spec csym)))
-                     (iv-len (and cspec (plist-get cspec :iv-size))))
-                (unless (and csym cspec (integerp iv-len) (> iv-len 0))
+                    (list (leff-t 'vault-invalid-iterations iterations))))
+          (when (or (< cipher-count leff-vault--min-ciphers)
+                    (> cipher-count leff-vault--max-ciphers))
+            (signal 'leff-vault-format-error
+                    (list (leff-t 'vault-invalid-cipher-count cipher-count))))
+          (let ((salt-start (+ 11 cipher-count))
+                (iv-start (+ 11 cipher-count leff-vault--salt-size)))
+            (when (< total-len (+ iv-start leff-vault--mac-size))
+              (signal 'leff-vault-format-error
+                      (list (leff-t 'vault-invalid-format))))
+            ;; Resolve cipher IDs and required IV sizes.
+            (let ((cipher-ids nil)
+                  (cipher-syms nil)
+                  (cipher-specs nil)
+                  (iv-lengths nil)
+                  (total-iv-len 0)
+                  (i 0))
+              (while (< i cipher-count)
+                (let* ((cid (aref container-bytes (+ 11 i)))
+                       (csym (leff-crypto-cipher-by-id cid))
+                       (cspec (and csym (leff-crypto-cipher-spec csym)))
+                       (iv-len (and cspec (plist-get cspec :iv-size))))
+                  (unless (and csym cspec (integerp iv-len) (> iv-len 0))
+                    (signal 'leff-vault-format-error
+                            (list (leff-t 'vault-unknown-cipher-id cid))))
+                  (push cid cipher-ids)
+                  (push csym cipher-syms)
+                  (push cspec cipher-specs)
+                  (push iv-len iv-lengths)
+                  (setq total-iv-len (+ total-iv-len iv-len)))
+                (setq i (1+ i)))
+              (setq cipher-ids (nreverse cipher-ids)
+                    cipher-syms (nreverse cipher-syms)
+                    cipher-specs (nreverse cipher-specs)
+                    iv-lengths (nreverse iv-lengths))
+              (let ((header-len (+ iv-start total-iv-len)))
+                (when (< total-len (+ header-len leff-vault--mac-size))
                   (signal 'leff-vault-format-error
-                          (list (leff-t 'vault-unknown-cipher-id cid))))
-                (push cid cipher-ids)
-                (push csym cipher-syms)
-                (push cspec cipher-specs)
-                (push iv-len iv-lengths)
-                (setq total-iv-len (+ total-iv-len iv-len)))
-              (setq i (1+ i)))
-            (setq cipher-ids (nreverse cipher-ids)
-                  cipher-syms (nreverse cipher-syms)
-                  cipher-specs (nreverse cipher-specs)
-                  iv-lengths (nreverse iv-lengths))
-            (let ((header-len (+ iv-start total-iv-len)))
-              (when (< total-len (+ header-len leff-vault--mac-size))
-                (signal 'leff-vault-format-error
-                        (list (leff-t 'vault-invalid-format))))
-              (let ((salt (substring container-bytes salt-start iv-start))
-                    (ivs nil)
-                    (pos iv-start))
-                (dolist (iv-len iv-lengths)
-                  (push (substring container-bytes pos (+ pos iv-len)) ivs)
-                  (setq pos (+ pos iv-len)))
-                (let ((auth-end (- total-len leff-vault--mac-size)))
-                  (list :version leff-vault--format-version
-                        :hash hash-sym
-                        :hash-id hash-id
-                        :iterations iterations
-                        :cipher-count cipher-count
-                        :ciphers cipher-syms
-                        :cipher-ids cipher-ids
-                        :cipher-specs cipher-specs
-                        :salt salt
-                        :salt-length leff-vault--salt-size
-                        :ivs (nreverse ivs)
-                        :iv-lengths iv-lengths
-                        :header-length header-len
-                        :ciphertext-length (- auth-end header-len)
-                        :auth-end auth-end
-                        :mac-length leff-vault--mac-size))))))))))
+                          (list (leff-t 'vault-invalid-format))))
+                (let ((salt (substring container-bytes salt-start iv-start))
+                      (ivs nil)
+                      (pos iv-start))
+                  (dolist (iv-len iv-lengths)
+                    (push (substring container-bytes pos (+ pos iv-len)) ivs)
+                    (setq pos (+ pos iv-len)))
+                  (let ((auth-end (- total-len leff-vault--mac-size)))
+                    (list :version version
+                          :hash hash-sym
+                          :hash-id hash-id
+                          :iterations iterations
+                          :cipher-count cipher-count
+                          :ciphers cipher-syms
+                          :cipher-ids cipher-ids
+                          :cipher-specs cipher-specs
+                          :salt salt
+                          :salt-length leff-vault--salt-size
+                          :ivs (nreverse ivs)
+                          :iv-lengths iv-lengths
+                          :header-length header-len
+                          :ciphertext-length (- auth-end header-len)
+                          :auth-end auth-end
+                          :mac-length leff-vault--mac-size)))))))))))
 
 (defun leff-vault-inspect-container (container-bytes)
   "Inspect unibyte CONTAINER-BYTES and return a metadata summary plist.
@@ -864,17 +972,25 @@ Does not require the passphrase or decrypt the payload.  Returned keys:
           :mac-length (plist-get parsed :mac-length))))
 
 (defun leff-vault--encrypt-bytes-raw
-    (plaintext-bytes pass-bytes keyfile-bytes hash-sym ciphers iterations)
+    (plaintext-bytes pass-bytes keyfile-bytes hash-sym ciphers iterations
+                     &optional master-key)
   "Encrypt unibyte PLAINTEXT-BYTES into a LEFF binary container.
-PASS-BYTES and optional KEYFILE-BYTES must be unibyte strings."
+When MASTER-KEY (64-byte unibyte) is non-nil, writes a fast v2 container
+using HKDF; otherwise writes a standalone v1 PBKDF2 container."
   (unless (and (stringp plaintext-bytes) (not (multibyte-string-p plaintext-bytes)))
     (signal 'leff-vault-error (list (leff-t 'vault-not-string))))
-  (let* ((hash-spec (leff-vault--validate-hash hash-sym))
+  (let* ((version (if master-key
+                      leff-vault--format-version-v2
+                    leff-vault--format-version-v1))
+         (hdr-iters (if master-key 0 iterations))
+         (hash-spec (leff-vault--validate-hash hash-sym))
          (hash-id (plist-get hash-spec :id))
          (cipher-specs (leff-vault--validate-ciphers ciphers))
          (cipher-count (length cipher-specs))
-         (_ (leff-vault--validate-iterations iterations))
-         (salt (leff-crypto-random-bytes leff-vault--salt-size))
+         (salt (progn
+                 (when (= version leff-vault--format-version-v1)
+                   (leff-vault--validate-iterations iterations))
+                 (leff-crypto-random-bytes leff-vault--salt-size)))
          (ivs nil)
          (cipher-id-str (make-string cipher-count 0))
          (keys-pair nil)
@@ -892,16 +1008,16 @@ PASS-BYTES and optional KEYFILE-BYTES must be unibyte strings."
               (setq i (1+ i))))
           (setq ivs (nreverse ivs))
           (setq header (concat leff-vault--magic
-                               (unibyte-string leff-vault--format-version hash-id)
-                               (leff-vault--u32-be iterations)
+                               (unibyte-string version hash-id)
+                               (leff-vault--u32-be hdr-iters)
                                (unibyte-string cipher-count)
                                cipher-id-str
                                salt
                                (apply #'concat ivs)))
           ;; Derive independent per-cipher keys and 64-byte MAC key.
           (setq keys-pair (leff-vault--derive-container-keys
-                           hash-sym hash-id cipher-specs salt iterations
-                           pass-bytes keyfile-bytes))
+                           hash-sym hash-id cipher-specs salt hdr-iters
+                           pass-bytes keyfile-bytes version master-key))
           ;; Cascade encryption: C_0 -> C_1 -> ... -> C_{K-1}.
           (let ((cur plaintext-bytes)
                 (specs cipher-specs)
@@ -936,12 +1052,14 @@ PASS-BYTES and optional KEYFILE-BYTES must be unibyte strings."
         (leff-sec-wipe-string ciphertext))
       (leff-sec-wipe-string mac))))
 
-(defun leff-vault--decrypt-bytes-raw (container-bytes pass-bytes keyfile-bytes)
+(defun leff-vault--decrypt-bytes-raw
+    (container-bytes pass-bytes keyfile-bytes &optional master-key)
   "Authenticate and decrypt unibyte CONTAINER-BYTES into unibyte plaintext.
 Verifies the 64-byte Encrypt-then-MAC tag in constant time BEFORE
 decrypting any ciphertext.  Signals `leff-vault-tamper-error' on MAC
 mismatch and `leff-vault-format-error' on malformed containers."
   (let* ((parsed (leff-vault--parse-container container-bytes))
+         (version (plist-get parsed :version))
          (hash-sym (plist-get parsed :hash))
          (hash-id (plist-get parsed :hash-id))
          (iterations (plist-get parsed :iterations))
@@ -960,12 +1078,16 @@ mismatch and `leff-vault-format-error' on malformed containers."
         (progn
           (setq keys-pair (leff-vault--derive-container-keys
                            hash-sym hash-id cipher-specs salt iterations
-                           pass-bytes keyfile-bytes))
+                           pass-bytes keyfile-bytes version master-key))
           ;; Authenticate header + ciphertext BEFORE decrypting.
           (setq computed-mac (leff-crypto-hmac hash-sym (cdr keys-pair) auth-data))
           (unless (leff-crypto-constant-time-equal-p stored-mac computed-mac)
             (signal 'leff-vault-tamper-error
                     (list (leff-t 'vault-tamper-detected))))
+          (when (and (= version leff-vault--format-version-v2)
+                     (/= iterations 0))
+            (signal 'leff-vault-format-error
+                    (list (leff-t 'vault-invalid-iterations iterations))))
           ;; Decrypt in reverse cascade order: C_{K-1} -> ... -> C_0.
           (setq cur (substring container-bytes header-len auth-end))
           (let ((rev-specs (reverse cipher-specs))
@@ -1009,14 +1131,35 @@ HASH-SYM, CIPHERS, and ITERATIONS default to `leff-vault-hash',
          (or iterations leff-vault-kdf-iterations))
       (leff-sec-wipe-string pass-bytes))))
 
-(defun leff-vault-decrypt-bytes (container-bytes passphrase &optional keyfile-bytes)
+(defun leff-vault-decrypt-bytes
+    (container-bytes passphrase &optional keyfile-bytes master-key)
   "Verify MAC and decrypt unibyte CONTAINER-BYTES using PASSPHRASE.
 Optional KEYFILE-BYTES is a unibyte string mixed with PASSPHRASE.
+Optional MASTER-KEY is a 64-byte unibyte vault master key for v2
+containers; when omitted for a v2 container, unwraps `vault-key.leff'
+in `leff-vault-directory' using PASSPHRASE and KEYFILE-BYTES.
 Signals `leff-vault-tamper-error' if MAC verification fails."
-  (let ((pass-bytes (leff-vault--utf8-to-unibyte passphrase)))
+  (let ((pass-bytes (leff-vault--utf8-to-unibyte passphrase))
+        (resolved-mk nil))
     (unwind-protect
-        (leff-vault--decrypt-bytes-raw container-bytes pass-bytes keyfile-bytes)
-      (leff-sec-wipe-string pass-bytes))))
+        (progn
+          (when (and (null master-key)
+                     (stringp container-bytes)
+                     (not (multibyte-string-p container-bytes))
+                     (>= (length container-bytes) 5)
+                     (string= (substring container-bytes 0 4) leff-vault--magic)
+                     (= (aref container-bytes 4) leff-vault--format-version-v2))
+            (let ((kpath (leff-vault--key-file-path (leff-vault--vault-root))))
+              (when (file-regular-p kpath)
+                (let ((kraw (leff-vault--read-raw-file kpath)))
+                  (unwind-protect
+                      (setq resolved-mk (leff-vault--decrypt-bytes-raw
+                                         kraw pass-bytes keyfile-bytes nil))
+                    (leff-sec-wipe-string kraw))))))
+          (leff-vault--decrypt-bytes-raw
+           container-bytes pass-bytes keyfile-bytes (or master-key resolved-mk)))
+      (leff-sec-wipe-string pass-bytes)
+      (leff-sec-wipe-string resolved-mk))))
 
 ;; ============================================================================
 ;; Session Key Cache, Locking & Action Passphrase Scope
@@ -1026,13 +1169,106 @@ Signals `leff-vault-tamper-error' if MAC verification fails."
   "Clear the in-memory manifest cache."
   (setq leff-vault--manifest-cache nil))
 
+(defun leff-vault--clear-master-key-cache ()
+  "Zero and clear the cached 64-byte vault master key."
+  (when leff-vault--master-key-cache
+    (let ((mk (plist-get leff-vault--master-key-cache :master-key)))
+      (when (stringp mk)
+        (leff-sec-wipe-string mk)))
+    (setq leff-vault--master-key-cache nil)))
+
+(defun leff-vault--key-file-path (vault-dir)
+  "Return absolute path to `vault-key.leff' inside VAULT-DIR."
+  (expand-file-name leff-vault--key-filename vault-dir))
+
+(defun leff-vault--store-master-key-cache (cfg master-key)
+  "Store a fresh copy of 64-byte MASTER-KEY in session cache for CFG."
+  (leff-vault--clear-master-key-cache)
+  (let* ((dir (plist-get cfg :dir))
+         (kpath (leff-vault--key-file-path dir))
+         (kf-path (plist-get cfg :keyfile-path))
+         (kf-sig (and kf-path
+                      (leff-vault--file-signature (expand-file-name kf-path)))))
+    (setq leff-vault--master-key-cache
+          (list :dir dir
+                :keyfile-path kf-path
+                :keyfile-sig kf-sig
+                :sig (leff-vault--file-signature kpath)
+                :master-key (copy-sequence master-key)))))
+
+(defun leff-vault--acquire-master-key
+    (cfg pass-bytes keyfile-bytes &optional create-if-missing use-cache)
+  "Load or create the 64-byte master key from `vault-key.leff' for CFG.
+Returns a fresh unibyte copy that the caller must wipe, or nil if
+`vault-key.leff' does not exist and CREATE-IF-MISSING is nil."
+  (let* ((dir (plist-get cfg :dir))
+         (kpath (leff-vault--key-file-path dir))
+         (sig (leff-vault--file-signature kpath))
+         (kf-path (plist-get cfg :keyfile-path))
+         (kf-sig (and kf-path
+                      (leff-vault--file-signature (expand-file-name kf-path)))))
+    (cond
+     ((and sig
+           use-cache
+           leff-vault--master-key-cache
+           (equal (plist-get leff-vault--master-key-cache :dir) dir)
+           (equal (plist-get leff-vault--master-key-cache :keyfile-path) kf-path)
+           (equal (plist-get leff-vault--master-key-cache :keyfile-sig) kf-sig)
+           (equal (plist-get leff-vault--master-key-cache :sig) sig))
+      (copy-sequence (plist-get leff-vault--master-key-cache :master-key)))
+     (sig
+      (let ((raw (leff-vault--read-raw-file kpath))
+            (mk nil))
+        (unwind-protect
+            (progn
+              (setq mk (leff-vault--decrypt-bytes-raw
+                        raw pass-bytes keyfile-bytes nil))
+              (unless (and (stringp mk)
+                           (not (multibyte-string-p mk))
+                           (= (length mk) leff-vault--master-key-size))
+                (leff-sec-wipe-string mk)
+                (signal 'leff-vault-format-error
+                        (list (leff-t 'vault-invalid-master-key))))
+              (when (and use-cache
+                         (or (leff-sec-should-cache-key-p)
+                             leff-vault--action-passphrase))
+                (leff-vault--store-master-key-cache cfg mk))
+              mk)
+          (leff-sec-wipe-string raw))))
+     (create-if-missing
+      (let* ((kdf-hash (leff-vault--effective-kdf-hash
+                        (plist-get cfg :hash) (plist-get cfg :kdf-hash)))
+             (mk (leff-crypto-random-bytes leff-vault--master-key-size))
+             (wrapped nil)
+             (ok nil))
+        (unwind-protect
+            (progn
+              (setq wrapped (leff-vault--encrypt-bytes-raw
+                             mk pass-bytes keyfile-bytes
+                             kdf-hash
+                             (plist-get cfg :ciphers)
+                             (plist-get cfg :kdf-iterations)
+                             nil))
+              (leff-vault--atomic-write-bytes kpath wrapped)
+              (when (and use-cache
+                         (or (leff-sec-should-cache-key-p)
+                             leff-vault--action-passphrase))
+                (leff-vault--store-master-key-cache cfg mk))
+              (setq ok t)
+              mk)
+          (leff-sec-wipe-string wrapped)
+          (unless ok
+            (leff-sec-wipe-string mk)))))
+     (t nil))))
+
 (defun leff-vault--lock-hook ()
-  "Zero cached vault secrets and manifest cache; registered with `leff-sec'.
+  "Zero cached vault secrets and caches; registered with `leff-sec'.
 Returns non-nil if an unlocked passphrase was wiped."
   (let ((was-unlocked (not (null leff-vault--cached-passphrase))))
     (when leff-vault--cached-passphrase
       (setq leff-vault--cached-passphrase
             (leff-sec-wipe-string leff-vault--cached-passphrase)))
+    (leff-vault--clear-master-key-cache)
     (leff-vault--clear-manifest-cache)
     (when was-unlocked
       (leff-bus-publish :vault-locked 'lock))
@@ -1046,7 +1282,7 @@ Returns non-nil if an unlocked passphrase was wiped."
 
 ;;;###autoload
 (defun leff-vault-lock (&optional reason)
-  "Immediately lock the LEFF vault and wipe cached passphrases from memory.
+  "Immediately lock the LEFF vault and wipe cached secrets from memory.
 Optional REASON (default `manual') is published with `:vault-locked' on
 `leff-bus'.  Returns non-nil if the vault was previously unlocked."
   (interactive)
@@ -1054,6 +1290,7 @@ Optional REASON (default `manual') is published with `:vault-locked' on
     (when leff-vault--cached-passphrase
       (setq leff-vault--cached-passphrase
             (leff-sec-wipe-string leff-vault--cached-passphrase)))
+    (leff-vault--clear-master-key-cache)
     (leff-vault--clear-manifest-cache)
     (when was-unlocked
       (leff-bus-publish :vault-locked (or reason 'manual)))
@@ -1064,8 +1301,9 @@ Optional REASON (default `manual') is published with `:vault-locked' on
 ;;;###autoload
 (defun leff-vault-unlock (&optional passphrase)
   "Unlock the LEFF vault by caching PASSPHRASE according to `leff-sec' policy.
-If PASSPHRASE is nil, prompts interactively via `leff-sec-read-password'.
-Under `per-action' policy, refuses to cache the passphrase and returns nil."
+When `vault-key.leff' exists, immediately verifies PASSPHRASE and caches
+the unwrapped 64-byte master key so subsequent file operations skip PBKDF2.
+Under `per-action' policy, refuses to cache and returns nil."
   (interactive)
   (if (not (leff-sec-should-cache-key-p))
       (progn
@@ -1075,34 +1313,55 @@ Under `per-action' policy, refuses to cache the passphrase and returns nil."
     (let* ((raw-pass (or passphrase
                          (leff-sec-read-password
                           (leff-t 'vault-passphrase-prompt))))
-           (pass-bytes nil))
+           (pass-bytes nil)
+           (verified-mk nil))
       (unwind-protect
           (progn
             (setq pass-bytes (leff-vault--utf8-to-unibyte raw-pass))
+            (when (and leff-vault-encrypt-p
+                       leff-vault-use-master-key-p
+                       (file-regular-p
+                        (leff-vault--key-file-path (leff-vault--vault-root))))
+              (let ((cfg (leff-vault--current-config))
+                    (kf-bytes nil))
+                (unwind-protect
+                    (progn
+                      (setq kf-bytes (leff-vault--read-keyfile-bytes
+                                      (plist-get cfg :keyfile-path))
+                            verified-mk (leff-vault--acquire-master-key
+                                         cfg pass-bytes kf-bytes nil nil)))
+                  (leff-sec-wipe-string kf-bytes))))
             (when leff-vault--cached-passphrase
               (leff-sec-wipe-string leff-vault--cached-passphrase))
             (setq leff-vault--cached-passphrase pass-bytes
                   pass-bytes nil)
+            (if verified-mk
+                (leff-vault--store-master-key-cache
+                 (leff-vault--current-config) verified-mk)
+              (leff-vault--clear-master-key-cache))
             (leff-sec-arm-lock-timer)
             (when (called-interactively-p 'interactive)
               (message "%s" (leff-t 'vault-unlocked)))
             t)
         (unless passphrase
           (leff-sec-wipe-string raw-pass))
-        (leff-sec-wipe-string pass-bytes)))))
+        (leff-sec-wipe-string pass-bytes)
+        (leff-sec-wipe-string verified-mk)))))
 
 (defmacro leff-vault-with-passphrase (passphrase &rest body)
   "Evaluate BODY with PASSPHRASE bound for all vault operations inside BODY.
-Wipes the temporary unibyte passphrase copy automatically on exit without
-modifying the global cached passphrase.  Works under all `leff-sec'
-caching policies including `per-action'."
+Isolates and wipes the temporary passphrase and master-key cache on exit
+without modifying the global session cache."
   (declare (indent 1) (debug t))
   (let ((copy-sym (make-symbol "leff-vault-pass-copy")))
-    `(let ((,copy-sym (leff-vault--utf8-to-unibyte ,passphrase)))
+    `(let ((,copy-sym (leff-vault--utf8-to-unibyte ,passphrase))
+           (leff-vault--master-key-cache nil)
+           (leff-vault--manifest-cache nil))
        (unwind-protect
            (let ((leff-vault--action-passphrase ,copy-sym)
                  (leff-vault--action-passphrase-fresh nil))
              ,@body)
+         (leff-vault--clear-master-key-cache)
          (leff-sec-wipe-string ,copy-sym)))))
 
 (defun leff-vault--acquire-action-passphrase ()
@@ -1155,6 +1414,7 @@ on exit and clears manifest cache under `per-action' policy."
           (leff-sec-wipe-string leff-vault--action-passphrase)
           (setq leff-vault--action-passphrase nil))
         (unless (and succeeded (leff-sec-should-cache-key-p))
+          (leff-vault--clear-master-key-cache)
           (leff-vault--clear-manifest-cache))))))
 
 ;; ============================================================================
@@ -1169,9 +1429,12 @@ on exit and clears manifest cache under `per-action' policy."
         :hash leff-vault-hash
         :ciphers (copy-sequence leff-vault-ciphers)
         :kdf-iterations leff-vault-kdf-iterations
-        :keyfile-path leff-vault-keyfile-path))
+        :keyfile-path leff-vault-keyfile-path
+        :use-master-key-p (and leff-vault-use-master-key-p t)
+        :kdf-hash leff-vault-kdf-hash))
 
-(defun leff-vault--write-payload-file (file-path utf8-bytes cfg pass-bytes keyfile-bytes)
+(defun leff-vault--write-payload-file
+    (file-path utf8-bytes cfg pass-bytes keyfile-bytes &optional master-key)
   "Write UTF8-BYTES to physical FILE-PATH according to vault config CFG."
   (if (plist-get cfg :encrypt-p)
       (let ((container (leff-vault--encrypt-bytes-raw
@@ -1180,19 +1443,22 @@ on exit and clears manifest cache under `per-action' policy."
                         keyfile-bytes
                         (plist-get cfg :hash)
                         (plist-get cfg :ciphers)
-                        (plist-get cfg :kdf-iterations))))
+                        (plist-get cfg :kdf-iterations)
+                        master-key)))
         (unwind-protect
             (leff-vault--atomic-write-bytes file-path container)
           (leff-sec-wipe-string container)))
     (leff-vault--atomic-write-bytes file-path utf8-bytes)))
 
-(defun leff-vault--read-payload-file (file-path cfg pass-bytes keyfile-bytes)
+(defun leff-vault--read-payload-file
+    (file-path cfg pass-bytes keyfile-bytes &optional master-key)
   "Read and optionally decrypt physical FILE-PATH according to vault config CFG.
 Returns raw unibyte UTF-8 bytes; caller must wipe if sensitive."
   (let ((raw (leff-vault--read-raw-file file-path)))
     (if (plist-get cfg :encrypt-p)
         (unwind-protect
-            (leff-vault--decrypt-bytes-raw raw pass-bytes keyfile-bytes)
+            (leff-vault--decrypt-bytes-raw
+             raw pass-bytes keyfile-bytes master-key)
           (leff-sec-wipe-string raw))
       raw)))
 
@@ -1266,7 +1532,7 @@ Signals `leff-vault-format-error' if the manifest structure is invalid."
       (leff-sec-wipe-string text))))
 
 (defun leff-vault--load-manifest-with-cfg
-    (cfg pass-bytes keyfile-bytes &optional use-cache)
+    (cfg pass-bytes keyfile-bytes &optional use-cache master-key)
   "Load manifest entries alist for vault config CFG.
 Returns nil if `manifest.leff' does not exist yet."
   (let* ((dir (plist-get cfg :dir))
@@ -1286,7 +1552,7 @@ Returns nil if `manifest.leff' does not exist yet."
       (copy-alist (plist-get leff-vault--manifest-cache :entries)))
      (t
       (let* ((plain (leff-vault--read-payload-file
-                     mpath cfg pass-bytes keyfile-bytes))
+                     mpath cfg pass-bytes keyfile-bytes master-key))
              (entries (unwind-protect
                           (leff-vault--parse-manifest-bytes plain)
                         (leff-sec-wipe-string plain))))
@@ -1300,13 +1566,14 @@ Returns nil if `manifest.leff' does not exist yet."
         entries)))))
 
 (defun leff-vault--save-manifest-with-cfg
-    (entries cfg pass-bytes keyfile-bytes &optional update-cache)
+    (entries cfg pass-bytes keyfile-bytes &optional update-cache master-key)
   "Atomically write manifest ENTRIES for vault config CFG."
   (let* ((dir (plist-get cfg :dir))
          (mpath (leff-vault--manifest-path dir))
          (bytes (leff-vault--serialize-manifest-bytes entries)))
     (unwind-protect
-        (leff-vault--write-payload-file mpath bytes cfg pass-bytes keyfile-bytes)
+        (leff-vault--write-payload-file
+         mpath bytes cfg pass-bytes keyfile-bytes master-key)
       (leff-sec-wipe-string bytes))
     (if (and update-cache (leff-sec-should-cache-key-p))
         (setq leff-vault--manifest-cache
@@ -1343,7 +1610,8 @@ Skips symlinks, `manifest.leff', and internal `.leff-*' temporary entries."
                             abs-dir nil directory-files-no-dot-files-regexp t))
                (unless (or (string-prefix-p leff-vault--temp-prefix name)
                            (and (null rel-prefix)
-                                (string= name leff-vault--manifest-filename)))
+                                (or (string= name leff-vault--manifest-filename)
+                                    (string= name leff-vault--key-filename))))
                  (let ((full (expand-file-name name abs-dir))
                        (rel (if rel-prefix
                                 (concat rel-prefix "/" name)
@@ -1357,13 +1625,14 @@ Skips symlinks, `manifest.leff', and internal `.leff-*' temporary entries."
         (walk root nil)))
     (sort results #'string<)))
 
-(defun leff-vault--list-files-with-cfg (cfg prefix pass-bytes keyfile-bytes &optional use-cache)
+(defun leff-vault--list-files-with-cfg
+    (cfg prefix pass-bytes keyfile-bytes &optional use-cache master-key)
   "List sorted logical paths matching PREFIX in vault described by CFG."
   (let* ((norm-prefix (leff-vault--validate-prefix prefix))
          (all-files
           (if (plist-get cfg :obfuscate-names-p)
               (let ((entries (leff-vault--load-manifest-with-cfg
-                              cfg pass-bytes keyfile-bytes use-cache)))
+                              cfg pass-bytes keyfile-bytes use-cache master-key)))
                 (sort (mapcar #'car entries) #'string<))
             (leff-vault--scan-plain-files (plist-get cfg :dir)))))
     (if (string-empty-p norm-prefix)
@@ -1386,6 +1655,7 @@ fails.  Signals `leff-vault-not-found-error' if the file does not exist."
      (lambda ()
        (let ((keyfile-bytes nil)
              (pass-bytes nil)
+             (master-key nil)
              (plain-bytes nil))
          (unwind-protect
              (let* ((dir (plist-get cfg :dir))
@@ -1403,10 +1673,13 @@ fails.  Signals `leff-vault-not-found-error' if the file does not exist."
                (when enc
                  (setq keyfile-bytes (leff-vault--read-keyfile-bytes
                                       (plist-get cfg :keyfile-path))
-                       pass-bytes (leff-vault--acquire-action-passphrase)))
+                       pass-bytes (leff-vault--acquire-action-passphrase))
+                 (when (plist-get cfg :use-master-key-p)
+                   (setq master-key (leff-vault--acquire-master-key
+                                     cfg pass-bytes keyfile-bytes nil t))))
                (if obf
                    (let* ((entries (leff-vault--load-manifest-with-cfg
-                                    cfg pass-bytes keyfile-bytes t))
+                                    cfg pass-bytes keyfile-bytes t master-key))
                           (pair (assoc logical-path entries)))
                      (unless pair
                        (signal 'leff-vault-not-found-error
@@ -1417,9 +1690,10 @@ fails.  Signals `leff-vault-not-found-error' if the file does not exist."
                  (signal 'leff-vault-not-found-error
                          (list (leff-t 'vault-not-found logical-path))))
                (setq plain-bytes (leff-vault--read-payload-file
-                                  phys-path cfg pass-bytes keyfile-bytes))
+                                  phys-path cfg pass-bytes keyfile-bytes master-key))
                (leff-vault--unibyte-to-utf8 plain-bytes))
            (leff-sec-wipe-string keyfile-bytes)
+           (leff-sec-wipe-string master-key)
            (leff-sec-wipe-string plain-bytes)))))))
 
 (defun leff-vault-write-string (logical-path utf8-string)
@@ -1433,11 +1707,13 @@ Returns LOGICAL-PATH."
     (when (plist-get cfg :encrypt-p)
       (leff-vault--validate-hash (plist-get cfg :hash))
       (leff-vault--validate-ciphers (plist-get cfg :ciphers))
-      (leff-vault--validate-iterations (plist-get cfg :kdf-iterations)))
+      (leff-vault--validate-iterations (plist-get cfg :kdf-iterations))
+      (leff-vault--validate-kdf-hash (plist-get cfg :kdf-hash)))
     (leff-vault--call-with-action-scope
      (lambda ()
        (let ((keyfile-bytes nil)
              (pass-bytes nil)
+             (master-key nil)
              (utf8-bytes nil))
          (unwind-protect
              (let ((dir (leff-vault--ensure-directory (plist-get cfg :dir)))
@@ -1446,11 +1722,14 @@ Returns LOGICAL-PATH."
                (when enc
                  (setq keyfile-bytes (leff-vault--read-keyfile-bytes
                                       (plist-get cfg :keyfile-path))
-                       pass-bytes (leff-vault--acquire-action-passphrase)))
+                       pass-bytes (leff-vault--acquire-action-passphrase))
+                 (when (plist-get cfg :use-master-key-p)
+                   (setq master-key (leff-vault--acquire-master-key
+                                     cfg pass-bytes keyfile-bytes t t))))
                (setq utf8-bytes (leff-vault--utf8-to-unibyte utf8-string))
                (if obf
                    (let* ((entries (leff-vault--load-manifest-with-cfg
-                                    cfg pass-bytes keyfile-bytes t))
+                                    cfg pass-bytes keyfile-bytes t master-key))
                           (existing (assoc logical-path entries))
                           (uuid (if existing
                                     (cdr existing)
@@ -1459,16 +1738,17 @@ Returns LOGICAL-PATH."
                      ;; Write data file BEFORE updating manifest so manifest
                      ;; never references a non-existent UUID after a crash.
                      (leff-vault--write-payload-file
-                      phys-path utf8-bytes cfg pass-bytes keyfile-bytes)
+                      phys-path utf8-bytes cfg pass-bytes keyfile-bytes master-key)
                      (unless existing
                        (setq entries (cons (cons logical-path uuid) entries))
                        (leff-vault--save-manifest-with-cfg
-                        entries cfg pass-bytes keyfile-bytes t)))
+                        entries cfg pass-bytes keyfile-bytes t master-key)))
                  (let ((phys-path (expand-file-name logical-path dir)))
                    (leff-vault--write-payload-file
-                    phys-path utf8-bytes cfg pass-bytes keyfile-bytes)))
+                    phys-path utf8-bytes cfg pass-bytes keyfile-bytes master-key)))
                logical-path)
            (leff-sec-wipe-string keyfile-bytes)
+           (leff-sec-wipe-string master-key)
            (leff-sec-wipe-string utf8-bytes)))))))
 
 (defun leff-vault-exists-p (logical-path)
@@ -1483,20 +1763,25 @@ Returns LOGICAL-PATH."
         (leff-vault--call-with-action-scope
          (lambda ()
            (let ((keyfile-bytes nil)
-                 (pass-bytes nil))
+                 (pass-bytes nil)
+                 (master-key nil))
              (unwind-protect
                  (progn
                    (when (plist-get cfg :encrypt-p)
                      (setq keyfile-bytes (leff-vault--read-keyfile-bytes
                                           (plist-get cfg :keyfile-path))
-                           pass-bytes (leff-vault--acquire-action-passphrase)))
+                           pass-bytes (leff-vault--acquire-action-passphrase))
+                     (when (plist-get cfg :use-master-key-p)
+                       (setq master-key (leff-vault--acquire-master-key
+                                         cfg pass-bytes keyfile-bytes nil t))))
                    (let* ((entries (leff-vault--load-manifest-with-cfg
-                                    cfg pass-bytes keyfile-bytes t))
+                                    cfg pass-bytes keyfile-bytes t master-key))
                           (pair (assoc logical-path entries)))
                      (and pair
                           (file-regular-p (expand-file-name (cdr pair) dir))
                           t)))
-               (leff-sec-wipe-string keyfile-bytes)))))))))
+               (leff-sec-wipe-string keyfile-bytes)
+               (leff-sec-wipe-string master-key)))))))))
 
 (defun leff-vault-delete (logical-path)
   "Delete LOGICAL-PATH from the LEFF vault.
@@ -1515,15 +1800,19 @@ Returns t if the entry existed and was deleted, or nil if it was absent."
         (leff-vault--call-with-action-scope
          (lambda ()
            (let ((keyfile-bytes nil)
-                 (pass-bytes nil))
+                 (pass-bytes nil)
+                 (master-key nil))
              (unwind-protect
                  (progn
                    (when (plist-get cfg :encrypt-p)
                      (setq keyfile-bytes (leff-vault--read-keyfile-bytes
                                           (plist-get cfg :keyfile-path))
-                           pass-bytes (leff-vault--acquire-action-passphrase)))
+                           pass-bytes (leff-vault--acquire-action-passphrase))
+                     (when (plist-get cfg :use-master-key-p)
+                       (setq master-key (leff-vault--acquire-master-key
+                                         cfg pass-bytes keyfile-bytes nil t))))
                    (let* ((entries (leff-vault--load-manifest-with-cfg
-                                    cfg pass-bytes keyfile-bytes t))
+                                    cfg pass-bytes keyfile-bytes t master-key))
                           (pair (assoc logical-path entries)))
                      (when pair
                        (let ((remaining (cl-remove logical-path entries
@@ -1532,11 +1821,12 @@ Returns t if the entry existed and was deleted, or nil if it was absent."
                          ;; Update manifest BEFORE unlinking UUID file so
                          ;; manifest never contains a dangling pointer.
                          (leff-vault--save-manifest-with-cfg
-                          remaining cfg pass-bytes keyfile-bytes t)
+                          remaining cfg pass-bytes keyfile-bytes t master-key)
                          (when (file-exists-p phys)
                            (delete-file phys))
                          t))))
-               (leff-sec-wipe-string keyfile-bytes)))))))))
+               (leff-sec-wipe-string keyfile-bytes)
+               (leff-sec-wipe-string master-key)))))))))
 
 (defun leff-vault-list-files (&optional prefix)
   "Return a sorted list of logical paths in the LEFF vault matching PREFIX.
@@ -1551,16 +1841,21 @@ When PREFIX is nil or empty, returns all logical files in the vault."
         (leff-vault--call-with-action-scope
          (lambda ()
            (let ((keyfile-bytes nil)
-                 (pass-bytes nil))
+                 (pass-bytes nil)
+                 (master-key nil))
              (unwind-protect
                  (progn
                    (when (plist-get cfg :encrypt-p)
                      (setq keyfile-bytes (leff-vault--read-keyfile-bytes
                                           (plist-get cfg :keyfile-path))
-                           pass-bytes (leff-vault--acquire-action-passphrase)))
+                           pass-bytes (leff-vault--acquire-action-passphrase))
+                     (when (plist-get cfg :use-master-key-p)
+                       (setq master-key (leff-vault--acquire-master-key
+                                         cfg pass-bytes keyfile-bytes nil t))))
                    (leff-vault--list-files-with-cfg
-                    cfg norm-prefix pass-bytes keyfile-bytes t))
-               (leff-sec-wipe-string keyfile-bytes)))))))))
+                    cfg norm-prefix pass-bytes keyfile-bytes t master-key))
+               (leff-sec-wipe-string keyfile-bytes)
+               (leff-sec-wipe-string master-key)))))))))
 
 ;; ============================================================================
 ;; Atomic Vault Migration
@@ -1586,6 +1881,12 @@ When PREFIX is nil or empty, returns all logical files in the vault."
          (iters (if (plist-member new-config :kdf-iterations)
                     (plist-get new-config :kdf-iterations)
                   (plist-get old-cfg :kdf-iterations)))
+         (use-mk (if (plist-member new-config :use-master-key-p)
+                     (and (plist-get new-config :use-master-key-p) t)
+                   (plist-get old-cfg :use-master-key-p)))
+         (kdf-hash (if (plist-member new-config :kdf-hash)
+                       (plist-get new-config :kdf-hash)
+                     (plist-get old-cfg :kdf-hash)))
          (kf-raw (cond
                   ((plist-member new-config :new-keyfile-path)
                    (plist-get new-config :new-keyfile-path))
@@ -1599,16 +1900,20 @@ When PREFIX is nil or empty, returns all logical files in the vault."
     (when enc
       (leff-vault--validate-hash hash)
       (leff-vault--validate-ciphers ciphers)
-      (leff-vault--validate-iterations iters))
+      (leff-vault--validate-iterations iters)
+      (leff-vault--validate-kdf-hash kdf-hash))
     (list :dir (plist-get old-cfg :dir)
           :encrypt-p enc
           :obfuscate-names-p obf
           :hash hash
           :ciphers ciphers
           :kdf-iterations iters
-          :keyfile-path kf)))
+          :keyfile-path kf
+          :use-master-key-p use-mk
+          :kdf-hash kdf-hash)))
 
-(defun leff-vault--read-all-for-migration (old-cfg old-pass old-kf-bytes)
+(defun leff-vault--read-all-for-migration
+    (old-cfg old-pass old-kf-bytes &optional old-master-key)
   "Read every logical file from OLD-CFG into an alist of `(PATH . UNIBYTE)'."
   (let* ((dir (plist-get old-cfg :dir))
          (obf (plist-get old-cfg :obfuscate-names-p))
@@ -1620,7 +1925,7 @@ When PREFIX is nil or empty, returns all logical files in the vault."
             (if obf
                 (when (file-regular-p (leff-vault--manifest-path dir))
                   (let ((entries (leff-vault--load-manifest-with-cfg
-                                  old-cfg old-pass old-kf-bytes nil)))
+                                  old-cfg old-pass old-kf-bytes nil old-master-key)))
                     (dolist (pair (sort (copy-sequence entries)
                                         (lambda (a b) (string< (car a) (car b)))))
                       (let* ((logical (car pair))
@@ -1630,13 +1935,15 @@ When PREFIX is nil or empty, returns all logical files in the vault."
                                   (list (leff-t 'vault-not-found logical))))
                         (push (cons logical
                                     (leff-vault--read-payload-file
-                                     phys old-cfg old-pass old-kf-bytes))
+                                     phys old-cfg old-pass old-kf-bytes
+                                     old-master-key))
                               records)))))
               (dolist (logical (leff-vault--scan-plain-files dir))
                 (let ((phys (expand-file-name logical dir)))
                   (push (cons logical
                               (leff-vault--read-payload-file
-                               phys old-cfg old-pass old-kf-bytes))
+                               phys old-cfg old-pass old-kf-bytes
+                               old-master-key))
                         records)))))
           (setq ok t)
           (nreverse records))
@@ -1648,94 +1955,143 @@ When PREFIX is nil or empty, returns all logical files in the vault."
     (staging-cfg records new-pass new-kf-bytes)
   "Write all `(LOGICAL-PATH . UNIBYTE)' RECORDS into STAGING-CFG directory."
   (let ((dir (leff-vault--ensure-directory (plist-get staging-cfg :dir)))
-        (obf (plist-get staging-cfg :obfuscate-names-p)))
-    (if obf
-        (let ((entries nil))
-          (dolist (rec records)
-            (let* ((logical (car rec))
-                   (bytes (cdr rec))
-                   (uuid (leff-vault--allocate-unique-uuid entries dir))
-                   (phys (expand-file-name uuid dir)))
-              (leff-vault--write-payload-file
-               phys bytes staging-cfg new-pass new-kf-bytes)
-              (push (cons logical uuid) entries)))
-          (leff-vault--save-manifest-with-cfg
-           (nreverse entries) staging-cfg new-pass new-kf-bytes nil))
-      (dolist (rec records)
-        (let ((phys (expand-file-name (car rec) dir)))
-          (leff-vault--write-payload-file
-           phys (cdr rec) staging-cfg new-pass new-kf-bytes))))))
+        (obf (plist-get staging-cfg :obfuscate-names-p))
+        (enc (plist-get staging-cfg :encrypt-p))
+        (use-mk (plist-get staging-cfg :use-master-key-p))
+        (staging-mk nil))
+    (unwind-protect
+        (progn
+          (when (and enc use-mk)
+            (setq staging-mk (leff-vault--acquire-master-key
+                              staging-cfg new-pass new-kf-bytes t nil)))
+          (if obf
+              (let ((entries nil))
+                (dolist (rec records)
+                  (let* ((logical (car rec))
+                         (bytes (cdr rec))
+                         (uuid (leff-vault--allocate-unique-uuid entries dir))
+                         (phys (expand-file-name uuid dir)))
+                    (leff-vault--write-payload-file
+                     phys bytes staging-cfg new-pass new-kf-bytes staging-mk)
+                    (push (cons logical uuid) entries)))
+                (leff-vault--save-manifest-with-cfg
+                 (nreverse entries) staging-cfg new-pass new-kf-bytes
+                 nil staging-mk))
+            (dolist (rec records)
+              (let ((phys (expand-file-name (car rec) dir)))
+                (leff-vault--write-payload-file
+                 phys (cdr rec) staging-cfg new-pass new-kf-bytes staging-mk)))))
+      (leff-sec-wipe-string staging-mk))))
 
 (defun leff-vault--verify-staging-dir
     (staging-cfg records new-pass new-kf-bytes)
   "Fully verify every file in STAGING-CFG against original RECORDS.
-Checks file inventory completeness, container headers (hash, cascade
-ciphers, iterations when encrypted), MAC authentication, and exact
-byte-for-byte plaintext equality.  Signals `leff-vault-migration-error'
-on any mismatch."
+Checks `vault-key.leff' (in v2 master-key mode), file inventory, headers,
+MAC authentication, and exact byte-for-byte plaintext equality."
   (let* ((dir (plist-get staging-cfg :dir))
          (enc (plist-get staging-cfg :encrypt-p))
          (obf (plist-get staging-cfg :obfuscate-names-p))
+         (use-mk (and enc (plist-get staging-cfg :use-master-key-p)))
+         (expected-ver (if use-mk
+                           leff-vault--format-version-v2
+                         leff-vault--format-version-v1))
+         (expected-iters (if use-mk 0 (plist-get staging-cfg :kdf-iterations)))
          (expected-paths (sort (mapcar #'car records) #'string<))
-         (actual-paths (leff-vault--list-files-with-cfg
-                        staging-cfg "" new-pass new-kf-bytes nil))
-         (manifest-entries (when obf
-                             (leff-vault--load-manifest-with-cfg
-                              staging-cfg new-pass new-kf-bytes nil))))
-    (unless (equal expected-paths actual-paths)
-      (signal 'leff-vault-migration-error
-              (list (leff-t 'vault-migration-verify-failed
-                            leff-vault--manifest-filename))))
-    (when (and enc obf)
-      (let* ((mraw (leff-vault--read-raw-file (leff-vault--manifest-path dir)))
-             (mmeta (unwind-protect
-                        (leff-vault-inspect-container mraw)
-                      (leff-sec-wipe-string mraw))))
-        (unless (and (eq (plist-get mmeta :hash) (plist-get staging-cfg :hash))
-                     (equal (plist-get mmeta :ciphers) (plist-get staging-cfg :ciphers))
-                     (= (plist-get mmeta :iterations)
-                        (plist-get staging-cfg :kdf-iterations)))
-          (signal 'leff-vault-migration-error
-                  (list (leff-t 'vault-migration-verify-failed
-                                leff-vault--manifest-filename))))))
-    (dolist (rec records)
-      (let* ((logical (car rec))
-             (expected-bytes (cdr rec))
-             (phys (if obf
-                       (let ((pair (assoc logical manifest-entries)))
-                         (unless pair
-                           (signal 'leff-vault-migration-error
-                                   (list (leff-t 'vault-migration-verify-failed
-                                                 logical))))
-                         (expand-file-name (cdr pair) dir))
-                     (expand-file-name logical dir)))
-             (raw (leff-vault--read-raw-file phys))
-             (verified nil))
-        (unwind-protect
-            (progn
-              (when enc
-                (let ((meta (leff-vault-inspect-container raw)))
-                  (unless (and (eq (plist-get meta :hash)
-                                   (plist-get staging-cfg :hash))
-                               (equal (plist-get meta :ciphers)
-                                      (plist-get staging-cfg :ciphers))
-                               (= (plist-get meta :iterations)
-                                  (plist-get staging-cfg :kdf-iterations)))
-                    (signal 'leff-vault-migration-error
-                            (list (leff-t 'vault-migration-verify-failed
-                                          logical)))))
-                (setq verified (leff-vault--decrypt-bytes-raw
-                                raw new-pass new-kf-bytes)))
-              (unless enc
-                (setq verified raw
-                      raw nil))
-              (unless (string= verified expected-bytes)
+         (verified-mk nil))
+    (unwind-protect
+        (progn
+          (when use-mk
+            (let* ((kpath (leff-vault--key-file-path dir))
+                   (kraw (progn
+                           (unless (file-regular-p kpath)
+                             (signal 'leff-vault-migration-error
+                                     (list (leff-t 'vault-migration-verify-failed
+                                                   leff-vault--key-filename))))
+                           (leff-vault--read-raw-file kpath)))
+                   (kmeta (unwind-protect
+                              (leff-vault-inspect-container kraw)
+                            (leff-sec-wipe-string kraw)))
+                   (exp-kdf-hash (leff-vault--effective-kdf-hash
+                                  (plist-get staging-cfg :hash)
+                                  (plist-get staging-cfg :kdf-hash))))
+              (unless (and (= (plist-get kmeta :version)
+                              leff-vault--format-version-v1)
+                           (eq (plist-get kmeta :hash) exp-kdf-hash)
+                           (equal (plist-get kmeta :ciphers)
+                                  (plist-get staging-cfg :ciphers))
+                           (= (plist-get kmeta :iterations)
+                              (plist-get staging-cfg :kdf-iterations)))
                 (signal 'leff-vault-migration-error
                         (list (leff-t 'vault-migration-verify-failed
-                                      logical)))))
-          (leff-sec-wipe-string raw)
-          (leff-sec-wipe-string verified))))
-    t))
+                                      leff-vault--key-filename))))
+              (setq verified-mk (leff-vault--acquire-master-key
+                                 staging-cfg new-pass new-kf-bytes nil nil))))
+          (let* ((actual-paths (leff-vault--list-files-with-cfg
+                                staging-cfg "" new-pass new-kf-bytes
+                                nil verified-mk))
+                 (manifest-entries
+                  (when obf
+                    (leff-vault--load-manifest-with-cfg
+                     staging-cfg new-pass new-kf-bytes nil verified-mk))))
+            (unless (equal expected-paths actual-paths)
+              (signal 'leff-vault-migration-error
+                      (list (leff-t 'vault-migration-verify-failed
+                                    leff-vault--manifest-filename))))
+            (when (and enc obf)
+              (let* ((mraw (leff-vault--read-raw-file
+                            (leff-vault--manifest-path dir)))
+                     (mmeta (unwind-protect
+                                (leff-vault-inspect-container mraw)
+                              (leff-sec-wipe-string mraw))))
+                (unless (and (= (plist-get mmeta :version) expected-ver)
+                             (eq (plist-get mmeta :hash)
+                                 (plist-get staging-cfg :hash))
+                             (equal (plist-get mmeta :ciphers)
+                                    (plist-get staging-cfg :ciphers))
+                             (= (plist-get mmeta :iterations) expected-iters))
+                  (signal 'leff-vault-migration-error
+                          (list (leff-t 'vault-migration-verify-failed
+                                        leff-vault--manifest-filename))))))
+            (dolist (rec records)
+              (let* ((logical (car rec))
+                     (expected-bytes (cdr rec))
+                     (phys (if obf
+                               (let ((pair (assoc logical manifest-entries)))
+                                 (unless pair
+                                   (signal 'leff-vault-migration-error
+                                           (list (leff-t 'vault-migration-verify-failed
+                                                         logical))))
+                                 (expand-file-name (cdr pair) dir))
+                             (expand-file-name logical dir)))
+                     (raw (leff-vault--read-raw-file phys))
+                     (verified nil))
+                (unwind-protect
+                    (progn
+                      (when enc
+                        (let ((meta (leff-vault-inspect-container raw)))
+                          (unless (and (= (plist-get meta :version) expected-ver)
+                                       (eq (plist-get meta :hash)
+                                           (plist-get staging-cfg :hash))
+                                       (equal (plist-get meta :ciphers)
+                                              (plist-get staging-cfg :ciphers))
+                                       (= (plist-get meta :iterations)
+                                          expected-iters))
+                            (signal 'leff-vault-migration-error
+                                    (list (leff-t 'vault-migration-verify-failed
+                                                  logical)))))
+                        (setq verified (leff-vault--decrypt-bytes-raw
+                                        raw new-pass new-kf-bytes verified-mk)))
+                      (unless enc
+                        (setq verified raw
+                              raw nil))
+                      (unless (string= verified expected-bytes)
+                        (signal 'leff-vault-migration-error
+                                (list (leff-t 'vault-migration-verify-failed
+                                              logical)))))
+                  (leff-sec-wipe-string raw)
+                  (leff-sec-wipe-string verified)))))
+          t)
+      (leff-sec-wipe-string verified-mk))))
 
 (defun leff-vault--apply-live-config (cfg)
   "Apply vault configuration plist CFG to live `leff-vault-*' variables."
@@ -1744,7 +2100,9 @@ on any mismatch."
         leff-vault-hash (plist-get cfg :hash)
         leff-vault-ciphers (copy-sequence (plist-get cfg :ciphers))
         leff-vault-kdf-iterations (plist-get cfg :kdf-iterations)
-        leff-vault-keyfile-path (plist-get cfg :keyfile-path)))
+        leff-vault-keyfile-path (plist-get cfg :keyfile-path)
+        leff-vault-use-master-key-p (plist-get cfg :use-master-key-p)
+        leff-vault-kdf-hash (plist-get cfg :kdf-hash)))
 
 (defun leff-vault--publish-config-changes (old-cfg new-cfg)
   "Publish `:settings-changed' events on `leff-bus' for changed vault settings."
@@ -1753,7 +2111,9 @@ on any mismatch."
                   (:hash . leff-vault-hash)
                   (:ciphers . leff-vault-ciphers)
                   (:kdf-iterations . leff-vault-kdf-iterations)
-                  (:keyfile-path . leff-vault-keyfile-path)))
+                  (:keyfile-path . leff-vault-keyfile-path)
+                  (:use-master-key-p . leff-vault-use-master-key-p)
+                  (:kdf-hash . leff-vault-kdf-hash)))
     (let ((old-val (plist-get old-cfg (car pair)))
           (new-val (plist-get new-cfg (car pair))))
       (unless (equal old-val new-val)
@@ -1801,6 +2161,7 @@ Returns a summary plist with `:migrated-files' and the new configuration."
          (new-pass nil)
          (old-kf-bytes nil)
          (new-kf-bytes nil)
+         (old-mk nil)
          (records nil)
          (moved-old nil)
          (moved-staging nil))
@@ -1862,8 +2223,13 @@ Returns a summary plist with `:migrated-files' and the new configuration."
 
           ;; Phase 2: Read and authenticate all files from existing vault.
           (leff-vault--clear-manifest-cache)
+          (leff-vault--clear-master-key-cache)
+          (when (and (plist-get old-cfg :encrypt-p)
+                     (file-regular-p (leff-vault--key-file-path vault-dir)))
+            (setq old-mk (leff-vault--acquire-master-key
+                          old-cfg old-pass old-kf-bytes nil nil)))
           (setq records (leff-vault--read-all-for-migration
-                         old-cfg old-pass old-kf-bytes))
+                         old-cfg old-pass old-kf-bytes old-mk))
 
           ;; Phase 3: Write migrated vault into isolated staging directory.
           (leff-vault--ensure-directory parent-dir)
@@ -1886,6 +2252,7 @@ Returns a summary plist with `:migrated-files' and the new configuration."
                 ;; Commit live configuration and session cache state.
                 (leff-vault--apply-live-config target-cfg)
                 (leff-vault--clear-manifest-cache)
+                (leff-vault--clear-master-key-cache)
                 (when leff-vault--cached-passphrase
                   (setq leff-vault--cached-passphrase
                         (leff-sec-wipe-string leff-vault--cached-passphrase)))
@@ -1909,6 +2276,7 @@ Returns a summary plist with `:migrated-files' and the new configuration."
                (error nil))
              (leff-vault--apply-live-config old-cfg)
              (leff-vault--clear-manifest-cache)
+             (leff-vault--clear-master-key-cache)
              (signal 'leff-vault-migration-error
                      (list (leff-t 'vault-migration-failed
                                    (error-message-string err))))))
@@ -1933,6 +2301,7 @@ Returns a summary plist with `:migrated-files' and the new configuration."
       (leff-sec-wipe-string new-pass)
       (leff-sec-wipe-string old-kf-bytes)
       (leff-sec-wipe-string new-kf-bytes)
+      (leff-sec-wipe-string old-mk)
       (dolist (rec records)
         (leff-sec-wipe-string (cdr rec)))
       (when (and (not moved-staging) (file-exists-p staging-dir))
